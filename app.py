@@ -1,82 +1,71 @@
-from tkinter import E
-from unicodedata import name
-from flask import *  
 import os
 import random
 import string
-from pymongo import MongoClient
+import sys
+from pathlib import Path
+
 from crontab import CronTab
+from flask import Flask, flash, redirect, render_template, request, url_for
+from pymongo import MongoClient
 
-app = Flask(__name__)  
-app.secret_key = "REMOVED"
+SCRIPT = Path(__file__).resolve().parent / "script.py"
 
-client = MongoClient('localhost', 27017)
-	
-my_cron = CronTab(user=True)
-db = client.alerts
-alerts = db.alerts
-count = alerts.count_documents({})
-# A decorator used to tell the application
-# which URL is associated function
-@app.route('/' '/index.html', methods =["GET", "POST"])
+app = Flask(__name__)
+app.secret_key = os.environ["FLASK_SECRET_KEY"]
+
+alerts = MongoClient(os.environ.get("MONGO_URL", "mongodb://localhost:27017")).alerts.alerts
+
+
+@app.route("/")
+@app.route("/index.html")
 def index():
-    data = alerts.find() 
-    return render_template('index.html' , data=data, count=count)
+    return render_template(
+        "index.html",
+        data=alerts.find(),
+        count=alerts.count_documents({}),
+        dept_count=len(alerts.distinct("dept")),
+    )
 
-       #return "fname"
-    #return render_template("home.html")
- 
-@app.route('/sumologic-input.html')
+
+@app.route("/sumologic-input.html")
 def sumo_input():
-    if request.method == "POST":
-       if request.method=='POST':
-            id = ''.join(random.choices(string.ascii_uppercase + string.digits, k=7))
-            source = 'bq'
-            dept = request.form['dept']
-            query = request.form['query']
-            description  = request.form['description']
-            threshold = request.form['threshold']
-            freq = request.form['freq']
-            slack = request.form['slack'] or None
-            email = request.form['email'] or None
-            jira = request.form['jira'] or None 
-            pagerduty = request.form['pagerduty'] or None
-            password = request.form['password']
-            print(dept,query,description,threshold,freq,slack,email,jira,pagerduty,password)
-            alerts.insert_one({'id':id,'source': source, 'dept': dept, 'query': query, 'description': description, 'threshold': threshold, 'freq': freq, 'email': email, 'slack': slack, 'jira': jira, 'pagerduty': pagerduty, 'password': password})
-            flash('You were successfully logged in')
-            return redirect(url_for('index'))
+    return render_template("sumologic-input.html")
 
-    return render_template('sumologic-input.html')
 
-@app.route('/bq-input.html', methods =["GET", "POST"])
+@app.route("/bq-input.html", methods=["GET", "POST"])
 def bq_input():
-    if request.method == "POST":
-       if request.method=='POST':
-            id = ''.join(random.choices(string.ascii_uppercase + string.digits, k=7))
-            source = 'sumologic'
-            dept = request.form['dept']
-            query = request.form['query']
-            description  = request.form['description']
-            threshold = request.form['threshold']
-            freq = request.form['freq']
-            slack = request.form['slack'] or None
-            email = request.form['email'] or None
-            jira = request.form['jira'] or None
-            pagerduty = request.form['pagerduty'] or None
-            password = request.form['password']
-            print(dept,query,description,threshold,freq,slack,email,jira,pagerduty,password)
-            alerts.insert_one({'id':id,'source': source, 'dept': dept, 'query': query, 'description': description, 'threshold': threshold, 'freq': freq, 'email': email, 'slack': slack, 'jira': jira, 'pagerduty': pagerduty, 'password': password})
-            job = my_cron.new(command='python ./script.py'+' '+ id)
-            if (freq == 'weekly'):
-                job.day.every(7)
-            else :
-                job.hour.every(freq)
-            my_cron.write()
-            flash('You were successfully logged in')
-            return redirect(url_for('index'))
+    if request.method == "GET":
+        return render_template("bq-input.html")
 
-    return render_template('bq-input.html') 
+    freq = request.form["freq"]
+    alert = {
+        "id": "".join(random.choices(string.ascii_uppercase + string.digits, k=7)),
+        "source": "bq",
+        "dept": request.form["dept"],
+        "query": request.form["query"],
+        "description": request.form["description"],
+        "threshold": float(request.form["threshold"]),
+        "freq": freq,
+        "email": request.form["email"] or None,
+        "slack": request.form["slack"] or None,
+        "jira": request.form["jira"] or None,
+        "pagerduty": request.form["pagerduty"] or None,
+    }
+    alerts.insert_one(alert)
 
-if __name__=='__main__':
-   app.run(host='0.0.0.0', port=80, debug="true")
+    cron = CronTab(user=True)
+    job = cron.new(command=f"{sys.executable} {SCRIPT} {alert['id']}")
+    if freq == "weekly":
+        job.setall("0 0 * * 0")
+    elif freq == "24":
+        job.setall("0 0 * * *")
+    else:
+        job.setall(f"0 */{int(freq)} * * *")
+    cron.write()
+
+    flash("Alert saved")
+    return redirect(url_for("index"))
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=8000)

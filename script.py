@@ -1,102 +1,55 @@
-from pymongo import MongoClient
-import os
 import csv
-import sys
+import io
+import os
 import smtplib
-from email.message import EmailMessage
+import subprocess
+import sys
 from datetime import datetime
+from email.message import EmailMessage
+
+from pymongo import MongoClient
 
 
-fields = []
-rows = []
-tempthreshold=0
-tempemail = ''
-tempslack = ''
-temppagerduty = ''
-tempjira = ''
-tempquery = ''
-
-def runBQ(query):
-    os.system('bq query --nouse_legacy_sql --format=csv "' + query
-              + '" > temp.csv')
-    parseCSV()
-
-def parseCSV():
-    with open('./temp.csv'
-              , 'r') as csvfile:
-        csvreader = csv.reader(csvfile)
-        fields = next(csvreader)
-        for row in csvreader:
-            rows.append(row)
-        for i in rows:
-            if (tempthreshold > i[1]):
-                triggerAlert(i)
-
-        
-
-    csvfile.close()
-#------------------Alert-------------------
-def triggerAlert(i):
-    if tempemail != '':
-        msg = EmailMessage()
-
-        # message="Hello Team, Below alert is triggered. Please check accordingly\n"+str(i)+"\nAdding query for reference\n" + str(tempquery)
-
-        cdatetime = datetime.now()
-        message = \
-            '''From: SRE team
+def run_bq(query):
+    result = subprocess.run(
+        ["bq", "query", "--nouse_legacy_sql", "--format=csv"],
+        input=query,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return list(csv.reader(io.StringIO(result.stdout)))[1:]
 
 
-Hello Team, Below alert is triggered at ''' \
-            + str(cdatetime) + '. Please check accordingly\n' + str(i) \
-            + '''
-
-Adding query for reference
-''' + str(tempquery)
-        msg.set_content(message)
-        msg['Subject'] = 'Alert trigerred'
-        msg['From'] = 'alerts@example.com'
-        msg['To'] = tempemail
-
-        # Send the message via our own SMTP server.
-
-        server = smtplib.SMTP('smtp.gmail.com', 587)
+def send_email(alert, row):
+    user = os.environ["SMTP_USER"]
+    msg = EmailMessage()
+    msg["Subject"] = f"Alert triggered: {alert['description']}"
+    msg["From"] = user
+    msg["To"] = alert["email"]
+    msg.set_content(
+        f"Time: {datetime.now():%Y-%m-%d %H:%M:%S}\n"
+        f"Threshold: {alert['threshold']}\n"
+        f"Result: {', '.join(row)}\n\n"
+        f"Query:\n{alert['query']}\n"
+    )
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587"))) as server:
         server.starttls()
-        server.login('alerts@example.com', 'REMOVED')
+        server.login(user, os.environ["SMTP_PASSWORD"])
         server.send_message(msg)
-        server.quit()
-
-#-----------------------
-
-client = MongoClient()
-
-mydatabase = client.alerts
-alerts = mydatabase.alerts
 
 
-id = sys.argv[1]
-cursor = mydatabase.alerts.find({"id" :id })
-for i in cursor:
-    tempthreshold = 0
-    tempemail = ''
-    tempslack = ''
-    temppagerduty = ''
-    tempjira = ''
-    if(id == i['id']):
-        if(i['source']=='bq'):
-            tempthreshold = i['threshold']
-            if i['email'] != 'null':
-                tempemail = i['email']
-            if i['slack'] != 'null':
-                tempslack = i['slack']
-            if i['jira'] != 'null':
-                tempjira = i['jira']
-            if i['pagerduty'] != 'null':
-                temppagerduty = i['pagerduty']
-            tempquery = i['query']
-            runBQ(i['query'])
-            break
-        #elif(i['source']=='Sumo'):
-            #runSumo(i[Query])
-    else : 
-        print("No record found")
+def main(alert_id):
+    alerts = MongoClient(os.environ.get("MONGO_URL", "mongodb://localhost:27017")).alerts.alerts
+    alert = alerts.find_one({"id": alert_id})
+    if alert is None:
+        sys.exit(f"no alert with id {alert_id}")
+
+    for row in run_bq(alert["query"]):
+        if float(row[1]) < alert["threshold"] and alert["email"]:
+            send_email(alert, row)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
